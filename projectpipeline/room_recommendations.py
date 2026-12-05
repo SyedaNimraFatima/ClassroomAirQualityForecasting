@@ -1,20 +1,3 @@
-"""
-Step 4: per-room facts and recommendations.
-
-1. What actually happened in each room during teaching hours (2022):
-   share of time above 1000 / 2000 ppm CO2, above 26 C, below 20 C, typical peak.
-2. Room physics from the data:
-   - air-change rate (ACH) when the room is empty, from how fast CO2 decays in the evening
-   - how fast CO2 rises at the start of a busy class -> rough implied number of people
-3. A simple, standard CO2 mass-balance model per room:
-       dC/dt = n * G * 1e6 / V  -  ACH * (C - C_out)
-   used to give: minutes until 1000 ppm for a given class size, and the largest class that
-   stays under 1000 ppm for a 45- or 90-minute session without opening windows.
-
-Assumptions (stated in the README): outdoor CO2 = 420 ppm; one seated adult exhales about
-G = 0.020 m3 CO2 per hour; well-mixed air; the sensor stands for the whole room.
-These are estimates to guide decisions, not measured head counts.
-"""
 import os
 
 import numpy as np
@@ -25,13 +8,14 @@ from features import CO2_BAD, CO2_GOOD, TMP_MAX, TMP_MIN, anonymise_rooms, compl
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, "outputs")
 RES = os.path.join(ROOT, "results")
+# Well-mixed room: dC/dt = n*G*1e6/V - ACH*(C - C_OUT). Planning estimates, not head counts.
 C_OUT = 420.0
 G = 0.020             # m3 CO2 per person per hour (seated adult, light activity)
 DEFAULT_ACH = 0.5     # used when a room has too few clean evening decays
 
 
 def evening_decay_ach(g):
-    """Fit log(C - C_out) over 19:00-22:00 on weekdays where nobody moves and CO2 started > 600 ppm."""
+    # empty-room air change rate: slope of log(C - C_out) on quiet weekday evenings, 19:00-22:00
     g = g.set_index("time")
     rates = []
     for day, d in g.groupby(g.index.date):
@@ -41,7 +25,7 @@ def evening_decay_ach(g):
         if len(w) < 30 or w["co2"].isna().mean() > 0.1 or w["pir"].fillna(0).sum() > 0:
             continue
         excess = (w["co2"] - C_OUT).clip(lower=1)
-        if excess.iloc[0] < 180:
+        if excess.iloc[0] < 180:   # needs to start above ~600 ppm for a usable decay
             continue
         hours = (w.index - w.index[0]).total_seconds() / 3600
         ok = excess > 20
@@ -54,7 +38,7 @@ def evening_decay_ach(g):
 
 
 def busy_rise_rate(g):
-    """90th percentile of 15-minute CO2 rise (ppm/min) during teaching hours, rising periods only."""
+    # 90th percentile of the 15-minute CO2 rise (ppm/min) in teaching hours
     rise = (g["co2"] - g["co2"].shift(3)) / 15
     occ = is_occupied_hours(g["time"])
     r = rise[occ & (rise > 2)]
@@ -63,7 +47,7 @@ def busy_rise_rate(g):
 
 def minutes_to_limit(n, V, ach, c0=450.0, limit=CO2_GOOD):
     S = n * G * 1e6 / V                 # ppm per hour added by people
-    c_ss = C_OUT + S / ach              # level the room settles at
+    c_ss = C_OUT + S / ach              # steady-state level
     if c_ss <= limit:
         return np.inf
     t = -np.log((c_ss - limit) / (c_ss - c0)) / ach

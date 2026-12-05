@@ -1,26 +1,6 @@
-"""
-Step 2: tune and compare model families on exactly the same task.
-
-Tasks (2022 data, teaching hours only, same rows for every model):
-  - CO2 30 minutes ahead               (regression)
-  - temperature 30 minutes ahead       (regression)
-  - ventilation alert: will CO2 pass 1000 ppm in the next 30 minutes?  (classification)
-
-Periods:
-  fit         18 Jan - 24 Apr 2022   models are trained here while tuning
-  validation  25 Apr - 15 May 2022   tuning choices are judged here (never on the test period)
-  test        17 May - 24 Sep 2022   final scores; each model is refit on fit+validation first
-
-Model families:
-  persistence baseline, Ridge / LogisticRegression, RandomForest, HistGradientBoosting,
-  SARIMAX (ARIMA with Fourier daily seasonality, one model per sensor), SVR (10,000-row sample),
-  and three deep-learning models with identical inputs: LSTM, TCN and Transformer (PyTorch).
-
-Outputs:
-  results/model_comparison.json, results/tuned_params.json, results/feature_importance.csv
-"""
 import json
 import os
+import sys
 import time
 import warnings
 
@@ -35,9 +15,10 @@ from sklearn.metrics import (average_precision_score, f1_score, mean_absolute_er
                              r2_score, recall_score)
 from sklearn.model_selection import ParameterSampler
 from sklearn.pipeline import make_pipeline
-from sklearn.preprocessing import StandardScaler
+from sklearn.svm import SVR
+from statsmodels.tsa.statespace.sarimax import SARIMAX
 
-from features import CO2_GOOD, FULL_FEATURES, DeltaModel, add_features
+from features import CO2_GOOD, FULL_FEATURES, DeltaModel, add_features, linear
 
 warnings.filterwarnings("ignore")
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -48,10 +29,22 @@ TRAIN_END = pd.Timestamp("2022-05-16")
 TEST_START = pd.Timestamp("2022-05-17")
 REG_TARGETS = {"co2_30": ("y_co2_30", "co2"), "tmp_30": ("y_tmp_30", "tmp")}
 ALERT = "y_alert30"
+SCALE = {"co2": 50.0, "tmp": 0.1}   # typical 30-min change, so both targets weigh about the same
+REG_NAMES = {"ridge_regression": "ridge_regression", "random_forest": "random_forest_regressor",
+             "hist_gradient_boosting": "hist_gradient_boosting_regressor"}
+CLF_NAMES = {"ridge_regression": "logistic_regression", "random_forest": "random_forest_classifier",
+             "hist_gradient_boosting": "hist_gradient_boosting_classifier"}
 rng = np.random.RandomState(SEED)
+FINAL = {}   # tuned HistGradientBoosting models, reused for feature importance
 
 
-# ------------------------------------------------------------------ helpers
+def masks(df, te):
+    present = (df.loc[te, "pir_sum30"] > 0).to_numpy()
+    early = (df.loc[te, "co2"] <= CO2_GOOD).to_numpy()
+    return present, early
+
+
+# train_evaluate.py has its own versions: they report more metrics and search thresholds differently
 def reg_scores(y, p, base, present):
     out = {}
     for name, m in [("all_teaching_hours", np.ones(len(y), bool)), ("people_present", present)]:
@@ -79,15 +72,10 @@ def best_thr(y, s):
     return float(grid[int(np.argmax(f))])
 
 
-def linear(m):
-    return make_pipeline(SimpleImputer(strategy="median"), StandardScaler(), m)
-
-
 def rf_pipe(m):
     return make_pipeline(SimpleImputer(strategy="median"), m)
 
 
-# ------------------------------------------------------------------ data
 def load():
     df = add_features(pd.read_pickle(os.path.join(OUT, "clean_2022.pkl")))
     df = df.reset_index(drop=True)
@@ -101,12 +89,10 @@ def load():
     return df, split
 
 
-# ------------------------------------------------------------------ tabular families
 def tabular_family(df, split, results, tuned):
     X = lambda idx: df.loc[idx, FULL_FEATURES]
     te = split["test"]
-    present = (df.loc[te, "pir_sum30"] > 0).to_numpy()
-    early = (df.loc[te, "co2"] <= CO2_GOOD).to_numpy()
+    present, early = masks(df, te)
 
     spaces = {
         "ridge_regression": [{"alpha": a} for a in [0.1, 1, 10, 100]],
@@ -124,7 +110,7 @@ def tabular_family(df, split, results, tuned):
         return HistGradientBoostingRegressor(random_state=SEED, **p)
 
     def make_clf(fam, p):
-        if fam == "ridge_regression":       # linear family for classification = logistic regression (C = 1/alpha)
+        if fam == "ridge_regression":       # C = 1/alpha
             return linear(LogisticRegression(C=1 / p["alpha"], max_iter=2000, class_weight="balanced"))
         if fam == "random_forest":
             return rf_pipe(RandomForestClassifier(n_estimators=100, max_samples=0.3, n_jobs=-1, random_state=SEED,
@@ -145,8 +131,7 @@ def tabular_family(df, split, results, tuned):
             m = DeltaModel(make_reg(fam, best), base).fit(X(split["train"]), df.loc[split["train"], target])
             fit_s = time.time() - t1
             t2 = time.time(); p_te = m.predict(X(te)); pred_s = time.time() - t2
-            name = {"ridge_regression": "ridge_regression", "random_forest": "random_forest_regressor",
-                    "hist_gradient_boosting": "hist_gradient_boosting_regressor"}[fam]
+            name = REG_NAMES[fam]
             results[task][name] = {"best_params": best, "configs_tried": len(space),
                                    "validation_MAE_best": round(float(min(val_mae)), 4),
                                    "fit_seconds": round(fit_s, 1), "predict_seconds": round(pred_s, 2),
@@ -157,7 +142,6 @@ def tabular_family(df, split, results, tuned):
             print(f"  {task} {name}: best {best} val MAE {min(val_mae):.3f} test MAE "
                   f"{results[task][name]['scores']['all_teaching_hours']['MAE']} ({time.time() - t0:.0f}s)", flush=True)
 
-    # alert
     y_te = df.loc[te, ALERT].to_numpy().astype(int)
     trend = (df.loc[te, "co2"] + 6 * df.loc[te, "co2_d5"].fillna(0)).to_numpy()
     results["alert30"]["rule_current_co2_above_1000"] = {"scores": clf_scores(y_te, df.loc[te, "co2"].to_numpy(), CO2_GOOD + 1e-9, early)}
@@ -176,8 +160,7 @@ def tabular_family(df, split, results, tuned):
         m = make_clf(fam, best).fit(X(split["train"]), df.loc[split["train"], ALERT])
         fit_s = time.time() - t1
         t2 = time.time(); s_te = m.predict_proba(X(te))[:, 1]; pred_s = time.time() - t2
-        name = {"ridge_regression": "logistic_regression", "random_forest": "random_forest_classifier",
-                "hist_gradient_boosting": "hist_gradient_boosting_classifier"}[fam]
+        name = CLF_NAMES[fam]
         bp = {"C": 1 / best["alpha"]} if fam == "ridge_regression" else best
         results["alert30"][name] = {"best_params": bp, "threshold": round(thr, 4), "configs_tried": len(space),
                                     "validation_F1_best": round(float(f1v), 4), "fit_seconds": round(fit_s, 1),
@@ -189,7 +172,6 @@ def tabular_family(df, split, results, tuned):
               f"{results['alert30'][name]['scores']['all_teaching_hours']['F1']} ({time.time() - t0:.0f}s)", flush=True)
 
 
-# ------------------------------------------------------------------ SARIMAX (one model per sensor)
 def fourier(idx, K=3):
     h = (idx.hour * 60 + idx.minute) / 1440
     cols = {}
@@ -200,19 +182,17 @@ def fourier(idx, K=3):
 
 
 def sarimax_forecasts(series, train_end, order, fit_days=28, horizons=range(1, 7)):
-    """Fit on the last `fit_days` before train_end, then filter the later data with fixed
-    parameters and return h-step-ahead forecasts made at every time step (no refitting)."""
-    from statsmodels.tsa.statespace.sarimax import SARIMAX
+    # Fit once on the last 28 days, then run the fixed model over the later data and read off
+    # h-step forecasts at every step. Refitting per step would take days for 33 sensors.
     s = series.asfreq("5min")
     fit = s[train_end - pd.Timedelta(days=fit_days):train_end - pd.Timedelta(minutes=5)]
-    model = SARIMAX(fit, exog=fourier(fit.index), order=order)
-    res = model.fit(disp=False, maxiter=50)
+    res = SARIMAX(fit, exog=fourier(fit.index), order=order).fit(disp=False, maxiter=50)
     later = s[train_end - pd.Timedelta(days=2):]
     r2 = res.apply(later, exog=fourier(later.index))
-    a = r2.filtered_state                                       # state after seeing data up to each step
+    a = r2.filtered_state
     Z, T = np.asarray(r2.model["design"]), np.asarray(r2.model["transition"])
     Z, T = (Z[:, :, 0] if Z.ndim == 3 else Z), (T[:, :, 0] if T.ndim == 3 else T)
-    beta = r2.params[[c for c in fourier(later.index[:1]).columns]].to_numpy()
+    beta = r2.params[list(fourier(later.index[:1]).columns)].to_numpy()
     X = fourier(later.index).to_numpy()
     out = {}
     Th = np.eye(T.shape[0])
@@ -222,16 +202,13 @@ def sarimax_forecasts(series, train_end, order, fit_days=28, horizons=range(1, 7
         reg = np.full(len(later), np.nan)
         reg[:-h] = X[h:] @ beta
         out[h] = pd.Series(level + reg, index=later.index)
-    return out, res.aic
+    return out
 
 
 def sarimax_family(df, split, results, tuned):
     te = split["test"]
-    present = (df.loc[te, "pir_sum30"] > 0).to_numpy()
-    early = (df.loc[te, "co2"] <= CO2_GOOD).to_numpy()
+    present, early = masks(df, te)
     sensors = df["sensor_key"].unique()
-    if os.environ.get("SMOKE"):
-        sensors = sensors[:4]
     # order chosen by validation MAE on 6 sensors (fit before 25 Apr, forecast 25 Apr - 15 May)
     orders = [(1, 1, 1), (2, 1, 1), (2, 1, 2)]
     pick = rng.choice(sensors, min(6, len(sensors)), replace=False)
@@ -243,7 +220,7 @@ def sarimax_family(df, split, results, tuned):
             err = []
             for sk in pick:
                 g = df[df.sensor_key == sk].set_index("time")[var]
-                fc, _ = sarimax_forecasts(g, FIT_END, order)
+                fc = sarimax_forecasts(g, FIT_END, order)
                 rows = val_idx[df.loc[val_idx, "sensor_key"] == sk]
                 p = fc[6].reindex(df.loc[rows, "time"]).to_numpy()
                 y = df.loc[rows, target].to_numpy()
@@ -260,7 +237,7 @@ def sarimax_family(df, split, results, tuned):
         g = df[df.sensor_key == sk].set_index("time")
         for var in ["co2", "tmp"]:
             try:
-                fc, _ = sarimax_forecasts(g[var], TRAIN_END, choice[var])
+                fc = sarimax_forecasts(g[var], TRAIN_END, choice[var])
             except Exception:
                 continue
             preds[var][sk] = fc[6]
@@ -286,25 +263,24 @@ def sarimax_family(df, split, results, tuned):
                                     "fit_and_forecast_seconds_all_sensors": round(secs, 1),
                                     "scores": reg_scores(df.loc[te, target].to_numpy(), p, b, present)}
         print(f"  {task} SARIMAX: test MAE {results[task]['sarimax']['scores']['all_teaching_hours']['MAE']}", flush=True)
-    # alert from SARIMAX: forecast max over the next 30 min, threshold chosen on validation sensors' run
+    # alert: highest forecast in the next 30 min against the 1000 ppm limit itself
     s = collect("co2_max")
     s = np.where(np.isnan(s), df.loc[te, "co2"].to_numpy(), s)
     y_te = df.loc[te, ALERT].to_numpy().astype(int)
-    thr = CO2_GOOD   # the forecast is in ppm, so the natural threshold is the limit itself
+    thr = CO2_GOOD
     results["alert30"]["sarimax"] = {"threshold_ppm": thr, "scores": clf_scores(y_te, s, thr, early)}
     print(f"  alert SARIMAX: test F1 {results['alert30']['sarimax']['scores']['all_teaching_hours']['F1']}", flush=True)
 
 
-# ------------------------------------------------------------------ LSTM
 SEQ_COLS = ["co2", "tmp", "rlf", "lux", "pir"]
 CTX_COLS = ["hour_sin", "hour_cos", "dow", "weekend", "volume_m3", "co2_wk", "co2_wk_d30", "co2_wk_d60",
             "pir_wk_next60", "tmp_wk_d60"]
 SEQ_LEN = 12   # last 60 minutes
 
 
-def deep_family(df, split, results, tuned, kind="lstm", seed=SEED):
-    """LSTM, TCN or Transformer. All three get identical inputs (last 60 min), outputs
-    (CO2 change, temperature change, alert) and tuning; only the sequence encoder differs."""
+def deep_family(df, split, results, tuned, kind, seed):
+    # LSTM, TCN and Transformer share inputs, outputs and tuning; only the encoder differs.
+    # torch is imported here so the rest of the script runs without it.
     import torch
     from torch import nn
     torch.manual_seed(seed)
@@ -319,9 +295,8 @@ def deep_family(df, split, results, tuned, kind="lstm", seed=SEED):
     base = np.nan_to_num(base)
     seq_all = np.concatenate([base, mask], axis=1)                       # 10 channels per step
     ctx_all = np.nan_to_num(((df[CTX_COLS] - mu[CTX_COLS]) / sd[CTX_COLS]).to_numpy(np.float32))
-    SC_CO2, SC_TMP = 50.0, 0.1
-    y1 = ((df["y_co2_30"] - df["co2"]) / SC_CO2).to_numpy(np.float32)
-    y2 = ((df["y_tmp_30"] - df["tmp"]) / SC_TMP).to_numpy(np.float32)
+    y1 = ((df["y_co2_30"] - df["co2"]) / SCALE["co2"]).to_numpy(np.float32)
+    y2 = ((df["y_tmp_30"] - df["tmp"]) / SCALE["tmp"]).to_numpy(np.float32)
     y3 = df[ALERT].to_numpy(np.float32)
     offs = np.arange(-SEQ_LEN + 1, 1)
 
@@ -342,7 +317,7 @@ def deep_family(df, split, results, tuned, kind="lstm", seed=SEED):
             return self.conv(nn.functional.pad(x, (self.pad, 0)))
 
     class TCN(nn.Module):
-        """Temporal Convolutional Network: causal dilated convolutions (dilation 1, 2, 4 -> sees 15 steps)."""
+        # dilations 1, 2, 4 with kernel 3: each output sees the last 15 steps
         def __init__(self, hidden):
             super().__init__()
             self.layers = nn.ModuleList([CausalConv(n_in if i == 0 else hidden, hidden, d) for i, d in enumerate([1, 2, 4])])
@@ -353,10 +328,9 @@ def deep_family(df, split, results, tuned, kind="lstm", seed=SEED):
             h = x
             for layer in self.layers:
                 h = torch.relu(layer(h))
-            return (h + self.skip(x))[:, :, -1]     # output at the latest time step
+            return (h + self.skip(x))[:, :, -1]
 
     class TransformerEnc(nn.Module):
-        """Transformer encoder: self-attention over the 12 time steps, learned position embedding."""
         def __init__(self, hidden):
             super().__init__()
             self.inp = nn.Linear(n_in, hidden)
@@ -404,8 +378,8 @@ def deep_family(df, split, results, tuned, kind="lstm", seed=SEED):
                 opt.zero_grad(); loss.backward(); opt.step()
             if val_rows is not None:
                 p = predict(net, val_rows)
-                v = mean_absolute_error(df.loc[val_rows, "y_co2_30"], p[0]) / 50 + \
-                    mean_absolute_error(df.loc[val_rows, "y_tmp_30"], p[1]) / 0.1
+                v = mean_absolute_error(df.loc[val_rows, "y_co2_30"], p[0]) / SCALE["co2"] + \
+                    mean_absolute_error(df.loc[val_rows, "y_tmp_30"], p[1]) / SCALE["tmp"]
                 history.append(v)
                 if v < best:
                     best, best_state = v, {k: x.clone() for k, x in net.state_dict().items()}
@@ -422,13 +396,12 @@ def deep_family(df, split, results, tuned, kind="lstm", seed=SEED):
                 outs.append(net(s, c).numpy())
         o = np.concatenate(outs)
         r = np.asarray(rows)
-        return (df.loc[r, "co2"].to_numpy() + o[:, 0] * SC_CO2, df.loc[r, "tmp"].to_numpy() + o[:, 1] * SC_TMP,
+        return (df.loc[r, "co2"].to_numpy() + o[:, 0] * SCALE["co2"], df.loc[r, "tmp"].to_numpy() + o[:, 1] * SCALE["tmp"],
                 1 / (1 + np.exp(-o[:, 2])))
 
     space = [{"hidden": h, "lr": lr} for h in [32, 64] for lr in [1e-3, 3e-3]]
-    # Deep models use the validation weeks for early stopping, so (unlike the tabular models) they are
-    # not refit on fit+validation: the network from the best training round of the best setting is kept.
-    # Retraining from scratch for a fixed number of rounds proved unstable from run to run.
+    # The validation weeks are used for early stopping, so the best network is kept instead of
+    # refitting on fit+validation: retraining for a fixed number of rounds was unstable.
     tried = []
     t0 = time.time()
     for p in space:
@@ -441,8 +414,7 @@ def deep_family(df, split, results, tuned, kind="lstm", seed=SEED):
     thr = best_thr(df.loc[split["val"], ALERT].to_numpy().astype(int), pv[2])
     te = split["test"].to_numpy()
     t2 = time.time(); p = predict(net, te); pred_s = time.time() - t2
-    present = (df.loc[te, "pir_sum30"] > 0).to_numpy()
-    early = (df.loc[te, "co2"] <= CO2_GOOD).to_numpy()
+    present, early = masks(df, te)
     info = {"best_params": {**best, "epochs": ep, "sequence": "last 60 min (12 steps)", "outputs": "CO2, temperature, alert (shared network)"},
             "configs_tried": len(space), "fit_seconds": round(fit_s, 1), "predict_seconds": round(pred_s, 2),
             "trained_on": "fit period only; best validation round kept (early stopping)"}
@@ -461,13 +433,12 @@ DEEP_SEEDS = [42, 43, 44]
 
 
 def deep_family_seeds(df, split, results, tuned, kind):
-    """Deep networks vary from one training run to the next, so each is trained with 3 random
-    starts. Reported scores are the average over the 3 runs; the spread is kept as *_std."""
+    # results vary between training runs, so report the mean and spread of 3 seeds
     runs = []
-    for sd in DEEP_SEEDS:
+    for seed in DEEP_SEEDS:
         r = {"co2_30": {}, "tmp_30": {}, "alert30": {}}
         t = {}
-        deep_family(df, split, r, t, kind, seed=sd)
+        deep_family(df, split, r, t, kind, seed)
         runs.append((r, t))
     for task in ["co2_30", "tmp_30", "alert30"]:
         per = [r[task][kind] for r, _ in runs]
@@ -486,25 +457,20 @@ def deep_family_seeds(df, split, results, tuned, kind):
           f"{results['alert30'][kind]['scores']['all_teaching_hours']['F1']}", flush=True)
 
 
-# ------------------------------------------------------------------ SVR (on a sample: kernel SVR does not scale)
-SVR_ROWS = 10000
+SVR_ROWS = 10000   # kernel SVR training time grows with rows squared
 
 
 def svr_family(df, split, results, tuned):
-    """Support Vector Regression (RBF kernel). Training time grows roughly with the square of the
-    number of rows, so it is trained on a random sample of 10,000 rows. Scores on the full test set."""
-    from sklearn.svm import SVR
     te = split["test"]
-    present = (df.loc[te, "pir_sum30"] > 0).to_numpy()
+    present, _ = masks(df, te)
     r = np.random.RandomState(SEED)
     fit_s = r.choice(split["fit"], min(SVR_ROWS, len(split["fit"])), replace=False)
     train_s = r.choice(split["train"], min(SVR_ROWS, len(split["train"])), replace=False)
     X = lambda idx: df.loc[idx, FULL_FEATURES]
     space = [{"C": c, "epsilon": e} for c in [1, 10, 100] for e in [0.1, 1.0]]
+    make = lambda p: linear(SVR(kernel="rbf", gamma="scale", C=p["C"], epsilon=p["epsilon"]))
     for task, (target, base) in REG_TARGETS.items():
-        scale = 50.0 if base == "co2" else 0.1       # SVR works on standardised changes
-        def make(p):
-            return linear(SVR(kernel="rbf", gamma="scale", C=p["C"], epsilon=p["epsilon"]))
+        scale = SCALE[base]
         val = []
         t0 = time.time()
         for p in space:
@@ -528,15 +494,13 @@ def svr_family(df, split, results, tuned):
               f"({time.time() - t0:.0f}s)", flush=True)
 
 
-# ------------------------------------------------------------------ feature importance
 def importance(df, split):
     te = split["test"]
     sample = rng.choice(te, size=min(40000, len(te)), replace=False)
     X = df.loc[sample, FULL_FEATURES]
     rows = []
     for task, (target, base) in REG_TARGETS.items():
-        # The model predicts the CHANGE and adds the current value back. Importance is measured on the
-        # change model, otherwise shuffling "co2"/"tmp" would also break that final addition.
+        # measured on the change model: shuffling "co2" would otherwise also break the add-back
         m = FINAL[task].estimator
         change = df.loc[sample, target] - df.loc[sample, base]
         r = permutation_importance(m, X, change, scoring=lambda est, X_, y_: -mean_absolute_error(y_, est.predict(X_)),
@@ -555,22 +519,15 @@ def importance(df, split):
     print("  saved results/feature_importance.csv", flush=True)
 
 
-FINAL = {}
-
-
 def main():
-    """python compare_models.py            -> everything
-       python compare_models.py svr deep      -> only those parts (results merged into the existing files)
-       parts: tabular, importance, sarimax, svr, lstm, tcn, transformer, deep (= all three deep models)"""
-    import sys
+    # python compare_models.py [part ...]   no parts = everything; named parts are merged into
+    # the saved results. Parts: tabular, importance, sarimax, svr, lstm, tcn, transformer, deep
     only = set(sys.argv[1:])
     run = lambda part: not only or part in only
     os.makedirs(RES, exist_ok=True)
     t0 = time.time()
     print("Building features...", flush=True)
     df, split = load()
-    if os.environ.get("SMOKE"):                       # quick code test on a small slice
-        split = {k: v[::60] for k, v in split.items()}
     print({k: len(v) for k, v in split.items()}, flush=True)
     cpath, tpath = os.path.join(RES, "model_comparison.json"), os.path.join(RES, "tuned_params.json")
     results = json.load(open(cpath)) if only and os.path.exists(cpath) else {"co2_30": {}, "tmp_30": {}, "alert30": {}}
@@ -580,7 +537,7 @@ def main():
         print("Tabular models (Ridge/Logistic, RandomForest, HistGradientBoosting)", flush=True)
         if run("tabular"):
             tabular_family(df, split, results, tuned)
-        else:   # importance only: refit the tuned HistGradientBoosting models
+        else:   # importance alone: refit the tuned models instead of re-tuning
             for task, (target, base) in REG_TARGETS.items():
                 FINAL[task] = DeltaModel(HistGradientBoostingRegressor(random_state=SEED, **tuned[f"hist_gradient_boosting_regressor_{task}"]),
                                          base).fit(df.loc[split["train"], FULL_FEATURES], df.loc[split["train"], target])
@@ -607,7 +564,7 @@ def main():
             deep_family_seeds(df, split, results, tuned, kind)
     results["setup"] = {"fit_period": "18 Jan - 24 Apr 2022", "validation_period": "25 Apr - 15 May 2022",
                         "test_period": "17 May - 24 Sep 2022", "rows": {k: int(len(v)) for k, v in split.items()},
-                        "note_true_sarima": "A seasonal SARIMA with a daily season (96 steps at 15-min resolution) did not finish "
+                        "note_true_sarima": "A seasonal SARIMA with a daily season (288 steps at 5-min resolution) did not finish "
                                             "fitting one sensor within 15 minutes, so the daily cycle is modelled with Fourier terms instead.",
                         "runtime_minutes": round(t_prev + (time.time() - t0) / 60, 1)}
     with open(os.path.join(RES, "model_comparison.json"), "w") as f:

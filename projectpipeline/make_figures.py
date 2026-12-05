@@ -1,4 +1,3 @@
-"""Step 5: figures for the README (saved to results/figures/)."""
 import json
 import os
 
@@ -47,7 +46,7 @@ def fig_example_day():
     fig.savefig(os.path.join(FIG, "01_example_day.png")); plt.close(fig)
 
 
-def fig_honest_scores(m):
+def fig_split_comparison(m):
     old = m["linear_regression"]["predict_current_temperature_from_other_current_readings"]
     leak = m["leakage_check_co2_30"]
     fig, axes = plt.subplots(1, 2, figsize=(10, 3.6))
@@ -74,7 +73,7 @@ def fig_honest_scores(m):
     fig.savefig(os.path.join(FIG, "02_why_scores_were_misleading.png")); plt.close(fig)
 
 
-def fig_forecast_week():
+def fig_forecast_examples():
     p = anonymise_rooms(pd.read_pickle(os.path.join(OUT, "preds_y_co2_30.pkl")))
     p["week"] = p.time.dt.to_period("W")
     busiest = p[p.y_co2_30 > 1000].groupby(["sensor_key", "week"]).size().idxmax()
@@ -137,6 +136,7 @@ def fig_rooms():
 
 def fig_capacity():
     t = anonymise_rooms(pd.read_csv(os.path.join(RES, "room_recommendations.csv")))
+    hall = t[t.room == "Room 07"].iloc[0]
     t = t[t.room != "Room 07"].sort_values("volume_m3")
     fig, ax = plt.subplots(figsize=(10, 4))
     x = np.arange(len(t))
@@ -144,7 +144,8 @@ def fig_capacity():
     ax.bar(x + 0.2, t.max_people_if_aired_every_20min, 0.38, color=AQUA, label="Fully aired every 20 min")
     ax.set_xticks(x, [f"{r}\n{int(v)} m³" for r, v in zip(t.room, t.volume_m3)], fontsize=7, rotation=90)
     ax.set_ylabel("People")
-    ax.set_title("Estimated largest group that keeps CO2 under 1000 ppm (lecture hall Room 07 not shown: ~170 / ~340)")
+    ax.set_title("Estimated largest group that keeps CO2 under 1000 ppm (lecture hall Room 07 not shown: "
+                 f"{hall.max_people_45min_under_1000} / {hall.max_people_if_aired_every_20min})")
     ax.legend(loc="upper left")
     ax.grid(axis="x", visible=False)
     fig.tight_layout()
@@ -242,7 +243,7 @@ def fig_alert(m):
         y = np.arange(len(names))
         for k, (metric, col) in enumerate([("precision", GREY), ("recall", AQUA), ("F1", BLUE)]):
             vals = [a[n][subset][metric] for n, _ in names]
-            ax.barh(y + (k - 1) * 0.27, vals, height=0.25, color=col, label=metric.capitalize() if metric != "F1" else "F1")
+            ax.barh(y + (k - 1) * 0.27, vals, height=0.25, color=col, label=metric.capitalize())
             for yi, v in zip(y + (k - 1) * 0.27, vals):
                 ax.text(v + 0.01, yi, f"{v:.2f}", va="center", fontsize=7, color=INK2)
         ax.set_yticks(y, [lab for _, lab in names], fontsize=8)
@@ -314,7 +315,7 @@ def fig_coverage():
 def main():
     os.makedirs(FIG, exist_ok=True)
     m = json.load(open(os.path.join(RES, "metrics.json")))
-    fig_example_day(); fig_honest_scores(m); fig_forecast_week(); fig_horizons(m); fig_rooms(); fig_capacity()
+    fig_example_day(); fig_split_comparison(m); fig_forecast_examples(); fig_horizons(m); fig_rooms(); fig_capacity()
     fig_model_comparison(); fig_importance(); fig_alert(m); fig_generalise(m); fig_coverage()
     print("Figures saved to", FIG)
 

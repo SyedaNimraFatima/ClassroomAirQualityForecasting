@@ -1,6 +1,4 @@
-"""
-    python pipeline/predict_room.py --room "Room 01" --time "2022-06-20 10:30"
-"""
+# python projectpipeline/predict_room.py --room "Room 01" --time "2022-03-17 08:15"
 import argparse
 import os
 import sys

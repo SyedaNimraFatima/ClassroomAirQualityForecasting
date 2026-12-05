@@ -1,16 +1,3 @@
-"""
-Step 1: load and tidy the classroom sensor data.
-
-Inputs  (relative to project root):
-  Data/DF22/<DataSetID>.csv          2022, 1-minute, one file per room (built by the old notebook)
-  Data/Sensor Data 2023/*.csv        2023, long format (phenomenonTime, result, name, thing_id)
-  Data/Classroom_List_FK10.xlsx      room, DataSetID, sensor, Thing ID, room volume
-
-Output:
-  outputs/clean_2022.pkl, outputs/clean_2023.pkl
-  One row per sensor per 5 minutes with columns:
-  time, room, sensor_key, volume_m3, co2, tmp, rlf, lux, pir
-"""
 import glob
 import os
 
@@ -23,9 +10,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA = os.path.join(ROOT, "Data")
 OUT = os.path.join(ROOT, "outputs")
 FREQ = "5min"
-
-# Physical sensor limits from Data/sensor_info.txt (Elsys ERS-CO2)
+# sensor ranges from Data/sensor_info.txt; CO2 floor raised to 300 because outdoor air is ~420 ppm
 LIMITS = {"co2": (300, 10000), "tmp": (0, 50), "rlf": (0, 100), "lux": (0, 2000), "pir": (0, 256)}
+AUDIT = []
 
 
 def load_rooms():
@@ -33,17 +20,11 @@ def load_rooms():
     rooms = rooms.dropna(subset=["Room"]).copy()
     rooms["DataSetID"] = rooms["DataSetID"].astype(int)
     rooms["Thing ID"] = rooms["Thing ID"].astype(int)
-    # SensorNumber = order of appearance within a DataSetID (same rule as the original notebook)
+    # matches the _1, _2, _3 sensor numbers in the 2022 file names
     rooms["SensorNumber"] = rooms.groupby("DataSetID").cumcount() + 1
     rooms = rooms.rename(columns={"Room Volume": "volume_m3", "Room": "room"})
-    # Anonymise room codes: the original codes are replaced by Room 01 ... Room 23 (in sorted
-    # order of the original codes, so rooms on the same floor keep neighbouring numbers).
-    names = room_aliases(rooms["room"])
-    rooms["room"] = rooms["room"].map(names)
-    return rooms[["room", "DataSetID", "SensorNumber", "Thing ID", "volume_m3", "Comments"]]
-
-
-AUDIT = []   # one row per year x measurement, saved to results/data_audit.csv
+    rooms["room"] = rooms["room"].map(room_aliases(rooms["room"]))
+    return rooms[["room", "DataSetID", "SensorNumber", "Thing ID", "volume_m3"]]
 
 
 def apply_limits(df, year=None):
@@ -58,14 +39,13 @@ def apply_limits(df, year=None):
 
 
 def resample_sensor(g):
-    """1-minute (or irregular) readings -> 5-minute means; PIR -> 5-minute sum."""
     g = g.set_index("time").sort_index()
     agg = {c: "mean" for c in ["co2", "tmp", "rlf", "lux"] if c in g}
     if "pir" in g:
         agg["pir"] = "sum"
     r = g.resample(FREQ).agg(agg)
     if "pir" in r:
-        # sum() turns an all-missing window into 0; put NaN back where there was no data
+        # sum() turns an empty window into 0, so put the gap back
         n = g["pir"].resample(FREQ).count()
         r.loc[n == 0, "pir"] = np.nan
     return r
@@ -100,10 +80,10 @@ def build_2023(rooms):
     d = d.drop_duplicates(["phenomenonTime", "thing_id", "name"])
     print(f"2023: {n_before - len(d)} exact duplicate readings removed")
     d["time"] = pd.to_datetime(d["phenomenonTime"], utc=True, format="ISO8601")
-    # 2023 timestamps are UTC; 2022 are local German time. Convert so hours mean the same thing.
+    # 2023 is UTC, 2022 is German local time
     d["time"] = d["time"].dt.tz_convert("Europe/Berlin").dt.tz_localize(None)
     d["var"] = d["name"].map(names)
-    raw = d.pivot_table(index=d.index, columns="var", values="result")   # one column per measure, raw readings
+    raw = d.pivot_table(index=d.index, columns="var", values="result")
     raw = apply_limits(raw, "2023")
     d["result"] = raw.stack().reindex(list(zip(d.index, d["var"]))).to_numpy()
     d = d.dropna(subset=["result"])
@@ -115,7 +95,7 @@ def build_2023(rooms):
     long = pd.concat(out).melt(id_vars=["time", "thing_id"], var_name="var").dropna(subset=["value"])
     wide = long.pivot_table(index=["time", "thing_id"], columns="var", values="value").reset_index()
     wide.columns.name = None
-    wide = apply_limits(wide)   # no-op safety check after averaging
+    wide = apply_limits(wide)   # 5-minute motion sums above 256 are dropped here
     wide = wide.merge(rooms, left_on="thing_id", right_on="Thing ID", how="inner")
     wide["sensor_key"] = wide["room"] + "#" + wide["SensorNumber"].astype(str)
     return wide
