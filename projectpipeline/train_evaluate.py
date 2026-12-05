@@ -58,7 +58,7 @@ def best_threshold(y, score):
 
 
 def linear_regression_baseline(df):
-    # the first (2023) version: same-time temperature from the other readings, random split
+    # same-time temperature from the other readings, scored with a random and a time split
     cols = ["co2", "lux", "pir", "rlf", "volume_m3"]
     d = df.dropna(subset=cols + ["tmp"]).copy()
     d["sensor_code"] = d["sensor_key"].astype("category").cat.codes
@@ -209,7 +209,7 @@ def main():
     print("Building features...")
     df = add_features(pd.read_pickle(os.path.join(OUT, "clean_2022.pkl")))
     results, preds = {}, {}
-    print("1. Linear regression (first version)")
+    print("1. Linear regression baseline")
     results["linear_regression"] = linear_regression_baseline(df)
     print(" ", results["linear_regression"])
     print("2. Ridge regression, HistGradientBoosting regressor and classifier (time split)")

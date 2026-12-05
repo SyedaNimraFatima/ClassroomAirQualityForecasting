@@ -52,13 +52,13 @@ def fig_split_comparison(m):
     fig, axes = plt.subplots(1, 2, figsize=(10, 3.6))
     ax = axes[0]
     vals = [old["random_80_20_split_R2"], old["time_split_R2"]]
-    ax.bar(["Random 80/20 split\n(original 2023 notebook)", "Train on past,\ntest on future"], vals,
+    ax.bar(["Random 80/20 split", "Train on past,\ntest on future"], vals,
            color=[GREY, BLUE], width=0.55)
     for i, v in enumerate(vals):
         ax.text(i, v + (0.04 if v >= 0 else -0.1), f"R² = {v:.2f}", ha="center", fontsize=9)
     ax.axhline(0, color=INK2, lw=0.8)
     ax.grid(axis="x", visible=False)
-    ax.set_title("Original 2023 method: linear regression,\nsame-time temperature from other readings")
+    ax.set_title("Linear regression baseline:\nsame-time temperature from other readings")
     ax.set_ylim(-1.2, 0.6)
     ax = axes[1]
     vals = [100 * leak["random_split"]["skill_vs_persistence"], 100 * leak["time_split"]["skill_vs_persistence"]]

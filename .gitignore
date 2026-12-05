@@ -8,7 +8,6 @@ tncenv/
 venv/
 __pycache__/
 *.pyc
-# Old first version kept outside the repository
 Scripts/
 *.ipynb_checkpoints
 archive/
